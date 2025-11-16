@@ -43,8 +43,10 @@
 ### Windows
 
 1. 安装Qt6和VLC播放器
-2. 打开CMakeLists.txt，根据你的VLC安装路径调整VLC库路径
-3. 使用CMake生成构建文件：
+2. vlc:https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/
+3. qt6:https://mirrors.tuna.tsinghua.edu.cn/qt/official_releases/online_installers/
+4. 打开CMakeLists.txt，根据你的VLC安装路径调整VLC库路径
+5. 使用CMake生成构建文件：
 ```bash
 mkdir build
 cd build

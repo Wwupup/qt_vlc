@@ -1,41 +1,42 @@
 #include "MainWindow.h"
 #include <QMessageBox>
 #include <QTime>
-#include <QCoreApplication>
-#include <QDir>
-#include <QFile>
-#include <QUrl>
-#include <vector>
-#ifdef _WIN32
-    #include <stdlib.h>  // for _putenv_s
-#else
-    #include <cstdlib>   // for setenv
-#endif
+#include <QTimer>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
-    , vlcInstance(nullptr)
-    , mediaPlayer(nullptr)
-    , media(nullptr)
+    , videoControl(nullptr)
     , filterManager(nullptr)
-    , isPlaying(false)
-    , isPaused(false)
 {
+    // 创建视频控制器
+    videoControl = new VideoControl(this);
+    
     // 创建滤镜管理器
     filterManager = new FilterManager(this);
     
     setupUI();
-    setupVLC();
     
-    // 创建定时器用于更新进度条
-    updateTimer = new QTimer(this);
-    connect(updateTimer, &QTimer::timeout, this, &MainWindow::updatePosition);
-    updateTimer->start(100); // 每100ms更新一次
+    // 连接视频控制信号（在初始化前连接，以便接收错误信号）
+    connectVideoControl();
+    
+    // 异步初始化VLC，不阻塞窗口显示
+    // 初始化在后台进行，只在打开文件时确保完成
+    videoControl->initializeAsync(videoWidget);
+    
+    // 监听初始化完成信号，设置滤镜管理器
+    connect(videoControl, &VideoControl::initialized, this, [this]() {
+        if (filterManager) {
+            filterManager->setMediaPlayer(videoControl->getMediaPlayer());
+            filterManager->setVLCInstance(videoControl->getVLCInstance());
+        }
+    });
 }
 
 MainWindow::~MainWindow()
 {
-    releaseVLC();
+    if (videoControl) {
+        videoControl->release();
+    }
 }
 
 void MainWindow::setupUI()
@@ -43,30 +44,89 @@ void MainWindow::setupUI()
     centralWidget = new QWidget(this);
     setCentralWidget(centralWidget);
     
+    // 设置整体样式
+    centralWidget->setStyleSheet(
+        "QWidget {"
+        "    background-color: #2b2b2b;"
+        "    color: #ffffff;"
+        "}"
+        "QPushButton {"
+        "    background-color: #3c3c3c;"
+        "    border: 1px solid #555555;"
+        "    border-radius: 4px;"
+        "    padding: 8px 16px;"
+        "    min-width: 80px;"
+        "    font-size: 13px;"
+        "}"
+        "QPushButton:hover {"
+        "    background-color: #4a4a4a;"
+        "    border-color: #666666;"
+        "}"
+        "QPushButton:pressed {"
+        "    background-color: #2a2a2a;"
+        "}"
+        "QPushButton:disabled {"
+        "    background-color: #252525;"
+        "    color: #666666;"
+        "    border-color: #333333;"
+        "}"
+        "QSlider::groove:horizontal {"
+        "    border: 1px solid #555555;"
+        "    height: 6px;"
+        "    background: #3c3c3c;"
+        "    border-radius: 3px;"
+        "}"
+        "QSlider::handle:horizontal {"
+        "    background: #0078d4;"
+        "    border: 1px solid #005a9e;"
+        "    width: 16px;"
+        "    height: 16px;"
+        "    margin: -6px 0;"
+        "    border-radius: 8px;"
+        "}"
+        "QSlider::handle:horizontal:hover {"
+        "    background: #1084d8;"
+        "}"
+        "QSlider::sub-page:horizontal {"
+        "    background: #0078d4;"
+        "    border-radius: 3px;"
+        "}"
+        "QLabel {"
+        "    color: #ffffff;"
+        "    font-size: 13px;"
+        "}"
+    );
+    
     mainLayout = new QVBoxLayout(centralWidget);
+    mainLayout->setSpacing(10);
+    mainLayout->setContentsMargins(10, 10, 10, 10);
     
     // 视频显示区域
     videoWidget = new QWidget(this);
-    videoWidget->setMinimumSize(640, 480);
-    videoWidget->setStyleSheet("background-color: black;");
-    mainLayout->addWidget(videoWidget);
+    videoWidget->setMinimumSize(800, 450);
+    videoWidget->setStyleSheet("background-color: #000000; border: 1px solid #555555;");
+    mainLayout->addWidget(videoWidget, 1);
     
     // 时间标签
     timeLabel = new QLabel("00:00 / 00:00", this);
     timeLabel->setAlignment(Qt::AlignCenter);
+    timeLabel->setStyleSheet("font-size: 14px; padding: 5px;");
     mainLayout->addWidget(timeLabel);
     
     // 进度条
     positionSlider = new QSlider(Qt::Horizontal, this);
     positionSlider->setRange(0, 1000);
     positionSlider->setValue(0);
-    connect(positionSlider, &QSlider::sliderPressed, this, [this]() {
-        if (updateTimer) updateTimer->stop();
-    });
-    connect(positionSlider, &QSlider::sliderReleased, this, [this]() {
-        setPosition(positionSlider->value());
-        if (updateTimer) updateTimer->start(100);
-    });
+    positionSlider->setStyleSheet(
+        "QSlider::groove:horizontal {"
+        "    height: 8px;"
+        "}"
+        "QSlider::handle:horizontal {"
+        "    width: 18px;"
+        "    height: 18px;"
+        "    margin: -6px 0;"
+        "}"
+    );
     connect(positionSlider, &QSlider::valueChanged, this, [this](int value) {
         if (positionSlider->isSliderDown()) {
             setPosition(value);
@@ -74,8 +134,13 @@ void MainWindow::setupUI()
     });
     mainLayout->addWidget(positionSlider);
     
+    // 控制区域布局（按钮 + 音量控制）
+    controlLayout = new QHBoxLayout();
+    controlLayout->setSpacing(10);
+    
     // 按钮布局
     buttonLayout = new QHBoxLayout();
+    buttonLayout->setSpacing(8);
     
     openButton = new QPushButton("打开文件", this);
     connect(openButton, &QPushButton::clicked, this, &MainWindow::openFile);
@@ -96,118 +161,74 @@ void MainWindow::setupUI()
     stopButton->setEnabled(false);
     buttonLayout->addWidget(stopButton);
     
+    // 暂时隐藏滤镜按钮
     filterButton = new QPushButton("滤镜", this);
     connect(filterButton, &QPushButton::clicked, this, &MainWindow::showFilterDialog);
+    filterButton->setVisible(false);
     buttonLayout->addWidget(filterButton);
     
     buttonLayout->addStretch();
-    mainLayout->addLayout(buttonLayout);
+    controlLayout->addLayout(buttonLayout);
     
-    // 创建滤镜UI
+    // 音量控制
+    volumeLabel = new QLabel("音量:", this);
+    volumeLabel->setStyleSheet("min-width: 40px;");
+    controlLayout->addWidget(volumeLabel);
+    
+    volumeSlider = new QSlider(Qt::Horizontal, this);
+    volumeSlider->setRange(0, 100);
+    volumeSlider->setValue(50);
+    volumeSlider->setMaximumWidth(120);
+    volumeSlider->setStyleSheet(
+        "QSlider::groove:horizontal {"
+        "    height: 6px;"
+        "}"
+        "QSlider::handle:horizontal {"
+        "    width: 14px;"
+        "    height: 14px;"
+        "    margin: -5px 0;"
+        "}"
+    );
+    connect(volumeSlider, &QSlider::valueChanged, this, &MainWindow::setVolume);
+    controlLayout->addWidget(volumeSlider);
+    
+    QLabel *volumeValueLabel = new QLabel("50%", this);
+    volumeValueLabel->setStyleSheet("min-width: 40px;");
+    volumeValueLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    connect(volumeSlider, &QSlider::valueChanged, this, [volumeValueLabel](int value) {
+        volumeValueLabel->setText(QString("%1%").arg(value));
+    });
+    controlLayout->addWidget(volumeValueLabel);
+    
+    mainLayout->addLayout(controlLayout);
+    
+    // 创建滤镜UI（但默认隐藏）
     setupFilterUI();
     
-    setWindowTitle("VLC Video Player");
-    resize(800, 700);
+    setWindowTitle("VLC视频播放器");
+    resize(900, 600);
 }
 
-void MainWindow::setupVLC()
+void MainWindow::connectVideoControl()
 {
-    // 获取可执行文件目录
-    QString appDir = QCoreApplication::applicationDirPath();
-    QString vlcPluginsPath = appDir + "/vlc/plugins";
-    
-    // 如果plugins目录不存在，尝试其他位置
-    if (!QDir(vlcPluginsPath).exists()) {
-        vlcPluginsPath = appDir + "/plugins";
-    }
-    
-    // 检查必要的文件是否存在
-    bool dllExists = QFile::exists(appDir + "/libvlc.dll") && QFile::exists(appDir + "/libvlccore.dll");
-    bool pluginsExist = QDir(vlcPluginsPath).exists();
-    
-    // 设置VLC插件路径环境变量（VLC会读取这个环境变量）
-    if (pluginsExist) {
-        QString nativePath = QDir::toNativeSeparators(vlcPluginsPath);
-        QByteArray pathBytes = nativePath.toUtf8();
-        #ifdef _WIN32
-            _putenv_s("VLC_PLUGIN_PATH", pathBytes.constData());
-        #else
-            setenv("VLC_PLUGIN_PATH", pathBytes.constData(), 1);
-        #endif
-    }
-    
-    // 构建VLC初始化参数
-    std::vector<const char*> vlc_args;
-    vlc_args.push_back("--intf");
-    vlc_args.push_back("dummy");
-    vlc_args.push_back("--no-video-title-show");
-    vlc_args.push_back("--quiet");
-    vlc_args.push_back("--ignore-config");  // 忽略配置文件
-    vlc_args.push_back("--no-plugins-cache");  // 不使用插件缓存
-    
-    // 尝试初始化VLC
-    vlcInstance = libvlc_new(static_cast<int>(vlc_args.size()), vlc_args.data());
-    
-    if (!vlcInstance) {
-        QString errorMsg = QString("Failed to initialize VLC library!\n\n");
-        errorMsg += QString("Diagnostic information:\n");
-        errorMsg += QString("Application directory: %1\n").arg(appDir);
-        errorMsg += QString("libvlc.dll exists: %1\n").arg(dllExists ? "Yes" : "No");
-        errorMsg += QString("libvlccore.dll exists: %1\n").arg(QFile::exists(appDir + "/libvlccore.dll") ? "Yes" : "No");
-        errorMsg += QString("Plugins directory exists: %1\n").arg(pluginsExist ? "Yes" : "No");
-        if (pluginsExist) {
-            errorMsg += QString("Plugins path: %1\n").arg(vlcPluginsPath);
-        }
-        errorMsg += QString("\nPossible solutions:\n");
-        errorMsg += QString("1. Ensure all VLC DLL dependencies are present\n");
-        errorMsg += QString("2. Check if Visual C++ Redistributable is installed\n");
-        errorMsg += QString("3. Try running the application as administrator");
-        
-        QMessageBox::critical(this, "Error", errorMsg);
+    if (!videoControl) {
         return;
     }
     
-    // 创建媒体播放器
-    mediaPlayer = libvlc_media_player_new(vlcInstance);
+    // 连接位置变化信号
+    connect(videoControl, &VideoControl::positionChanged, this, &MainWindow::onPositionChanged);
     
-    if (!mediaPlayer) {
-        QMessageBox::critical(this, "Error", "Failed to create VLC media player!\nPlease ensure VLC is installed.");
-        return;
-    }
+    // 连接时间变化信号
+    connect(videoControl, &VideoControl::timeChanged, this, &MainWindow::onTimeChanged);
     
-    // 设置滤镜管理器的媒体播放器和VLC实例
-    if (filterManager) {
-        filterManager->setMediaPlayer(mediaPlayer);
-        filterManager->setVLCInstance(vlcInstance);
-    }
+    // 连接状态变化信号
+    connect(videoControl, &VideoControl::stateChanged, this, &MainWindow::onStateChanged);
     
-    // 设置视频输出窗口（Windows使用HWND）
-#ifdef _WIN32
-    libvlc_media_player_set_hwnd(mediaPlayer, (void*)videoWidget->winId());
-#elif defined(__linux__)
-    libvlc_media_player_set_xwindow(mediaPlayer, videoWidget->winId());
-#elif defined(__APPLE__)
-    libvlc_media_player_set_nsobject(mediaPlayer, (void*)videoWidget->winId());
-#endif
-}
-
-void MainWindow::releaseVLC()
-{
-    if (media) {
-        libvlc_media_release(media);
-        media = nullptr;
-    }
+    // 连接播放完成信号
+    connect(videoControl, &VideoControl::playbackFinished, this, &MainWindow::onPlaybackFinished);
     
-    if (mediaPlayer) {
-        libvlc_media_player_stop(mediaPlayer);
-        libvlc_media_player_release(mediaPlayer);
-        mediaPlayer = nullptr;
-    }
-    
-    if (vlcInstance) {
-        libvlc_release(vlcInstance);
-        vlcInstance = nullptr;
-    }
+    // 连接错误信号
+    connect(videoControl, &VideoControl::errorOccurred, this, &MainWindow::onVideoError);
 }
 
 void MainWindow::openFile()
@@ -223,173 +244,73 @@ void MainWindow::openFile()
         return;
     }
     
-    // 检查文件是否存在
-    if (!QFile::exists(fileName)) {
-        QMessageBox::critical(this, "错误", QString("文件不存在：\n%1").arg(fileName));
+    if (!videoControl) {
         return;
     }
     
-    // 释放之前的媒体
-    if (media) {
-        libvlc_media_release(media);
-        media = nullptr;
+    // 加载媒体文件
+    if (!videoControl->loadMedia(fileName)) {
+        return; // 错误信息已通过信号发送
     }
     
-    // 将文件路径转换为本地编码（Windows下使用本地编码）
-    // 使用file://协议格式，这样VLC可以正确处理路径
-    QString fileUrl = QUrl::fromLocalFile(fileName).toString();
-    QByteArray fileUrlBytes = fileUrl.toUtf8();
-    
-    // 使用libvlc_media_new_location创建媒体（推荐方式）
-    media = libvlc_media_new_location(vlcInstance, fileUrlBytes.constData());
-    
-    // 如果失败，尝试使用路径方式
-    if (!media) {
-        // 转换为Windows本地路径格式
-        QString nativePath = QDir::toNativeSeparators(fileName);
-        QByteArray pathBytes = nativePath.toUtf8();
-        media = libvlc_media_new_path(vlcInstance, pathBytes.constData());
-    }
-    
-    if (!media) {
-        QString errorMsg = QString("无法加载媒体文件！\n\n")
-                          + QString("文件路径: %1\n").arg(fileName)
-                          + QString("文件URL: %1\n").arg(fileUrl)
-                          + QString("\n可能的原因：\n")
-                          + QString("1. 文件格式不支持\n")
-                          + QString("2. 文件已损坏\n")
-                          + QString("3. VLC插件缺失");
-        QMessageBox::critical(this, "错误", errorMsg);
-        return;
-    }
-    
-    // 设置媒体到滤镜管理器
+    // 设置滤镜管理器
     if (filterManager) {
-        filterManager->setMedia(media);
+        filterManager->setMedia(videoControl->getMedia());
     }
     
-    // 设置媒体到播放器
-    libvlc_media_player_set_media(mediaPlayer, media);
-    
-    // 启用播放控制按钮
-    playButton->setEnabled(true);
-    pauseButton->setEnabled(false);
-    stopButton->setEnabled(true);
-    
-    isPlaying = false;
-    isPaused = false;
-    
-    positionSlider->setValue(0);
-    timeLabel->setText("00:00 / 00:00");
+    // 自动播放
+    QTimer::singleShot(100, this, [this]() {
+        play();
+    });
 }
 
 void MainWindow::play()
 {
-    if (!mediaPlayer) {
-        return;
+    if (videoControl) {
+        videoControl->play();
     }
-    
-    if (isPaused) {
-        // 如果已暂停，则继续播放
-        libvlc_media_player_play(mediaPlayer);
-        isPaused = false;
-        isPlaying = true;
-    } else if (!isPlaying) {
-        // 如果未播放，则开始播放
-        int ret = libvlc_media_player_play(mediaPlayer);
-        if (ret == 0) {
-            isPlaying = true;
-            isPaused = false;
-        } else {
-            QMessageBox::warning(this, "Warning", "Failed to play media!");
-            return;
-        }
-    }
-    
-    playButton->setEnabled(false);
-    pauseButton->setEnabled(true);
 }
 
 void MainWindow::pause()
 {
-    if (!mediaPlayer || !isPlaying) {
-        return;
+    if (videoControl) {
+        videoControl->pause();
     }
-    
-    libvlc_media_player_pause(mediaPlayer);
-    isPaused = true;
-    isPlaying = false;
-    
-    playButton->setEnabled(true);
-    pauseButton->setEnabled(false);
 }
 
 void MainWindow::stop()
 {
-    if (!mediaPlayer) {
-        return;
+    if (videoControl) {
+        videoControl->stop();
     }
-    
-    libvlc_media_player_stop(mediaPlayer);
-    isPlaying = false;
-    isPaused = false;
-    
-    positionSlider->setValue(0);
-    timeLabel->setText("00:00 / 00:00");
-    
-    playButton->setEnabled(true);
-    pauseButton->setEnabled(false);
-}
-
-void MainWindow::updatePosition()
-{
-    if (!mediaPlayer || !isPlaying) {
-        return;
-    }
-    
-    // 检查播放状态
-    libvlc_state_t state = libvlc_media_player_get_state(mediaPlayer);
-    if (state == libvlc_Ended || state == libvlc_Error || state == libvlc_Stopped) {
-        isPlaying = false;
-        isPaused = false;
-        playButton->setEnabled(true);
-        pauseButton->setEnabled(false);
-        positionSlider->setValue(0);
-        return;
-    }
-    
-    // 更新进度条
-    float pos = libvlc_media_player_get_position(mediaPlayer);
-    if (pos >= 0.0f && pos <= 1.0f && !positionSlider->isSliderDown()) {
-        positionSlider->setValue(static_cast<int>(pos * 1000));
-    }
-    
-    // 更新时间标签
-    updateTime();
 }
 
 void MainWindow::setPosition(int position)
 {
-    if (!mediaPlayer) {
+    if (!videoControl) {
         return;
     }
     
     float pos = position / 1000.0f;
-    libvlc_media_player_set_position(mediaPlayer, pos);
+    videoControl->setPosition(pos);
 }
 
-void MainWindow::updateTime()
+void MainWindow::setVolume(int volume)
 {
-    if (!mediaPlayer) {
-        return;
+    if (videoControl) {
+        videoControl->setVolume(volume);
     }
-    
-    libvlc_time_t currentTime = libvlc_media_player_get_time(mediaPlayer);
-    libvlc_time_t totalTime = libvlc_media_player_get_length(mediaPlayer);
-    
-    if (currentTime < 0) currentTime = 0;
-    if (totalTime < 0) totalTime = 0;
-    
+}
+
+void MainWindow::onPositionChanged(float position)
+{
+    if (!positionSlider->isSliderDown()) {
+        positionSlider->setValue(static_cast<int>(position * 1000));
+    }
+}
+
+void MainWindow::onTimeChanged(qint64 currentTime, qint64 totalTime)
+{
     QTime current(0, 0, 0);
     current = current.addMSecs(static_cast<int>(currentTime));
     
@@ -401,6 +322,26 @@ void MainWindow::updateTime()
         .arg(total.toString("mm:ss"));
     
     timeLabel->setText(timeStr);
+}
+
+void MainWindow::onStateChanged(bool isPlaying, bool isPaused)
+{
+    playButton->setEnabled(!isPlaying);
+    pauseButton->setEnabled(isPlaying);
+    stopButton->setEnabled(isPlaying || isPaused);
+}
+
+void MainWindow::onPlaybackFinished()
+{
+    playButton->setEnabled(true);
+    pauseButton->setEnabled(false);
+    positionSlider->setValue(0);
+    timeLabel->setText("00:00 / 00:00");
+}
+
+void MainWindow::onVideoError(const QString &error)
+{
+    QMessageBox::critical(this, "错误", error);
 }
 
 void MainWindow::setupFilterUI()
@@ -527,7 +468,7 @@ void MainWindow::showFilterDialog()
 
 void MainWindow::applyFourPointCorrection()
 {
-    if (!filterManager || !media) {
+    if (!filterManager || !videoControl || !videoControl->getMedia()) {
         QMessageBox::warning(this, "Warning", "Please load a video file first!");
         return;
     }

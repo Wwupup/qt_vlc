@@ -15,12 +15,7 @@
 #include <QGridLayout>
 #include <QCheckBox>
 #include "FilterManager.h"
-
-#ifdef _WIN32
-    #include <vlc/vlc.h>
-#else
-    #include <vlc/vlc.h>
-#endif
+#include "VideoControl.h"
 
 class MainWindow : public QMainWindow
 {
@@ -35,9 +30,13 @@ private slots:
     void play();
     void pause();
     void stop();
-    void updatePosition();
     void setPosition(int position);
-    void updateTime();
+    void setVolume(int volume);
+    void onPositionChanged(float position);
+    void onTimeChanged(qint64 currentTime, qint64 totalTime);
+    void onStateChanged(bool isPlaying, bool isPaused);
+    void onPlaybackFinished();
+    void onVideoError(const QString &error);
     void showFilterDialog();
     void applyFourPointCorrection();
     void resetFourPointCorrection();
@@ -46,8 +45,7 @@ private slots:
 private:
     void setupUI();
     void setupFilterUI();
-    void setupVLC();
-    void releaseVLC();
+    void connectVideoControl();
     
     // UI组件
     QWidget *centralWidget;
@@ -58,7 +56,9 @@ private:
     QPushButton *stopButton;
     QPushButton *filterButton;
     QSlider *positionSlider;
+    QSlider *volumeSlider;
     QLabel *timeLabel;
+    QLabel *volumeLabel;
     QVBoxLayout *mainLayout;
     QHBoxLayout *buttonLayout;
     QHBoxLayout *controlLayout;
@@ -77,20 +77,11 @@ private:
     QPushButton *resetCorrectionButton;
     QCheckBox *enableCorrectionCheckBox;
     
-    // VLC组件
-    libvlc_instance_t *vlcInstance;
-    libvlc_media_player_t *mediaPlayer;
-    libvlc_media_t *media;
+    // 视频控制
+    VideoControl *videoControl;
     
     // 滤镜管理器
     FilterManager *filterManager;
-    
-    // 定时器
-    QTimer *updateTimer;
-    
-    // 状态
-    bool isPlaying;
-    bool isPaused;
 };
 
 #endif // MAINWINDOW_H
